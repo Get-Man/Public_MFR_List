@@ -10,6 +10,7 @@ from google.oauth2.service_account import Credentials
 
 # --- 1. CONFIGURATION ---
 SHEET_ID = "1ck0bnINN6jdXE4I58YDpBMOf4P3IGj-WS1guIiTkMqQ"
+SHEET_NAME = "MFR"
 # The old list endpoint (mfr.moh.gov.et/api/Facility/GetFacilities) is broken
 # server-side. The public register exposes a working, unauthenticated proxy.
 LIST_API_URL = "https://mfrpublic.moh.gov.et/api/mfr/facility/GetFacilities"
@@ -25,8 +26,13 @@ MAX_CONCURRENT_DETAILS = 45
 RESCUE_CONCURRENCY = 8       # slow second pass for requests that failed under load
 BATCH_WRITE_SIZE = 500
 PAGE_SIZE = 100            # public proxy rejects showPerPage > 100
-MAX_PAGES = 500             # fallback cap (500 x 100 = 50,000 facilities) if the API gives no page count
+MAX_PAGES = 1000            # hard cap (1000 x 100 = 100,000 facilities) if the API gives no count
 HTTP_TIMEOUT = 30            # total seconds per request (15 was too tight at 45 concurrent)
+INDEX_ATTEMPTS = 5          # per-page retries before the whole page is called failed
+DETAIL_ATTEMPTS = 5
+# A scan that finds less than this share of the API's own totalCount is treated as
+# incomplete, and the run falls back to the IDs already in the sheet.
+MIN_INDEX_COVERAGE = 0.95
 
 
 # --- 2. HELPERS ---
@@ -46,6 +52,33 @@ def retry_sync(fn, *args, attempts=5, **kwargs):
             wait = backoff(attempt)
             print(f"  retrying {getattr(fn, '__name__', fn)} in {wait:.1f}s ({exc})")
             time.sleep(wait)
+
+
+def envelope_error(data):
+    """The MFR API answers HTTP 200 even when it is down.
+
+    A healthy response looks like {"result": 0, "model": ...}; an outage or a
+    missing record looks like {"result": 1, "message": "...", "model": null}.
+    Treating that as "no rows" is what used to silently drop facilities, so every
+    reader goes through this check first.
+    """
+    if not isinstance(data, dict):
+        return None
+    result = data.get("result")
+    if result in (None, 0, "0", False):
+        return None
+    return str(data.get("message") or f"API result={result}")
+
+
+def retry_after_seconds(response, fallback):
+    """Honour Retry-After when it is a number of seconds, ignore HTTP-date values."""
+    raw = response.headers.get("Retry-After")
+    if not raw:
+        return fallback
+    try:
+        return max(1.0, float(raw))
+    except ValueError:
+        return fallback
 
 
 def warn_fallback(row_count, missing_count):
@@ -85,6 +118,9 @@ def get_gspread_client():
 
 # --- 4. DYNAMIC PARSER ---
 def dynamic_parser(api_payload):
+    if not isinstance(api_payload, dict):
+        raise ValueError("facility profile is not a JSON object")
+
     cleaned_record = {}
     for key, val in api_payload.items():
         if isinstance(val, dict):
@@ -147,60 +183,76 @@ async def fetch_page_async(session, page_number, semaphore):
     if REGION_IDS:
         payload["regionId"] = REGION_IDS
     timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT)
+    last_error = "unknown error"
     async with semaphore:
-        for attempt in range(5):
+        for attempt in range(INDEX_ATTEMPTS):
             wait = backoff(attempt)
             try:
                 async with session.post(LIST_API_URL, json=payload, timeout=timeout) as response:
                     if response.status == 200:
-                        return orjson.loads(await response.read()), None
-                    if response.status == 429:
-                        wait = float(response.headers.get("Retry-After", wait))
-            except Exception:
-                pass  # fall through to backoff
-            if attempt < 4:
+                        data = orjson.loads(await response.read())
+                        error = envelope_error(data)
+                        if error is None:
+                            return data, None
+                        last_error = error
+                    elif response.status == 429:
+                        last_error = "HTTP 429 (rate limited)"
+                        wait = retry_after_seconds(response, wait)
+                    else:
+                        last_error = f"HTTP {response.status}"
+            except Exception as exc:
+                last_error = str(exc) or exc.__class__.__name__
+            if attempt < INDEX_ATTEMPTS - 1:
                 await asyncio.sleep(wait)
+    print(f"   ❌ index page {page_number} failed after {INDEX_ATTEMPTS} attempts ({last_error})")
     return None, page_number
 
 
 def _records_from(data):
     """The API wraps results in `model`; tolerate a bare list too."""
     if isinstance(data, list):
-        return data
-    if isinstance(data, dict):
-        return data.get("model") or []
-    return []
+        records = data
+    elif isinstance(data, dict):
+        records = data.get("model") or []
+    else:
+        records = []
+    return [record for record in records if isinstance(record, dict)]
 
 
 async def get_all_facility_ids_async(session):
     print("🚀 Scanning National Registry Index...")
     all_ids = set(GUARANTEED_IDS)
 
-    # Read page 1 first so we can use the API's own total instead of guessing 150 pages.
+    # Read page 1 first so we can use the API's own totals instead of guessing pages.
     first_data, first_fail = await fetch_page_async(session, 1, asyncio.Semaphore(1))
     if first_fail is not None:
-        raise SystemExit("❌ FATAL: could not fetch even page 1 of the registry index.")
-
-    total_pages = MAX_PAGES
+        raise SystemExit("registry index page 1 is unavailable")
     first_rows = _records_from(first_data)
-    if first_rows and isinstance(first_rows[0], dict) and first_rows[0].get("pageCount"):
-        try:
-            total_pages = int(first_rows[0]["pageCount"])
-            print(f"   API reports {total_pages} pages of results")
-        except (TypeError, ValueError):
-            pass
+    if not first_rows:
+        raise SystemExit("registry index returned an empty first page")
 
     meta = first_data if isinstance(first_data, dict) else {}
+    total_count = None
     for key in ("totalCount", "total", "count", "totalRecords", "totalItems"):
         if key in meta:
             try:
-                needed = -(-int(meta[key]) // PAGE_SIZE)
-                if needed > total_pages:
-                    print(f"   API reports {meta[key]} records -> scanning {needed} pages")
-                    total_pages = needed
+                total_count = int(meta[key])
             except (TypeError, ValueError):
                 pass
             break
+
+    total_pages = MAX_PAGES
+    if total_count:
+        total_pages = min(MAX_PAGES, -(-total_count // PAGE_SIZE))
+        print(f"   API reports {total_count} facilities -> scanning {total_pages} pages")
+    else:
+        reported_pages = first_rows[0].get("pageCount") or meta.get("pageCount")
+        if reported_pages:
+            try:
+                total_pages = min(MAX_PAGES, int(reported_pages))
+                print(f"   API reports {total_pages} pages of results")
+            except (TypeError, ValueError):
+                pass
 
     page_semaphore = asyncio.Semaphore(MAX_CONCURRENT_PAGES)
     tasks = [fetch_page_async(session, p, page_semaphore) for p in range(2, total_pages + 1)]
@@ -219,14 +271,16 @@ async def get_all_facility_ids_async(session):
         rescue = await asyncio.gather(
             *[fetch_page_async(session, p, rescue_sem) for p in failed_pages]
         )
+        still_failed = []
         for data, failed_page in rescue:
             if failed_page is None:
                 pages.append(_records_from(data))
             else:
+                still_failed.append(failed_page)
                 print(f"   ❌ still failing: index page {failed_page}")
 
-        if any(fp is not None for _, fp in rescue):
-            raise SystemExit("❌ FATAL: some index pages never loaded. Aborting to avoid a partial write.")
+        if still_failed:
+            raise SystemExit(f"{len(still_failed)} index pages never loaded")
 
     region_counts = {}
     for data in pages:
@@ -244,10 +298,24 @@ async def get_all_facility_ids_async(session):
     print(f"📍 Scan complete. Found {len(all_ids)} unique facilities across {len(region_counts)} regions.")
     for name, count in sorted(region_counts.items(), key=lambda kv: -kv[1]):
         print(f"   {name}: {count}")
+
+    if not region_counts:
+        raise SystemExit("registry index returned no usable facility records")
+
+    # Guard against silently truncated scans: if the API told us how many
+    # facilities exist and we collected far fewer, do not overwrite the sheet.
+    if total_count and not REGION_IDS:
+        coverage = len(all_ids) / total_count
+        print(f"   index coverage: {len(all_ids)}/{total_count} ({coverage:.1%})")
+        if coverage < MIN_INDEX_COVERAGE:
+            raise SystemExit(
+                f"registry index only returned {len(all_ids)} of {total_count} facilities"
+            )
+
     if not REGION_IDS and len(region_counts) <= 1:
         print("::warning::Only one region came back from the index. The API may be ignoring "
               "the missing regionId filter; check the region breakdown above.")
-    return list(all_ids)
+    return sorted(all_ids)
 
 
 def get_ids_from_sheet(sheet):
@@ -275,23 +343,40 @@ async def fetch_single_facility_async(session, fac_id, semaphore):
     """Returns (profile, fac_id, error_kind) where error_kind is None/'missing'/'failed'."""
     url = f"{DETAIL_API_BASE_URL}{fac_id}"
     timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT)
+    last_error = "unknown error"
     async with semaphore:
-        for attempt in range(5):
+        for attempt in range(DETAIL_ATTEMPTS):
             wait = backoff(attempt)
             try:
                 async with session.get(url, timeout=timeout) as resp:
-                    if resp.status == 200:
-                        data = orjson.loads(await resp.read())
-                        return dynamic_parser(data["model"]), fac_id, None
                     if resp.status == 404:
                         # Registry deleted this facility between the index scan and now.
                         return None, fac_id, "missing"
-                    if resp.status == 429:
-                        wait = float(resp.headers.get("Retry-After", wait))
-            except Exception:
-                pass
-            if attempt < 4:
+                    if resp.status == 200:
+                        data = orjson.loads(await resp.read())
+                        error = envelope_error(data)
+                        model = data.get("model") if isinstance(data, dict) else None
+                        if error is None and isinstance(model, dict):
+                            try:
+                                return dynamic_parser(model), fac_id, None
+                            except Exception as exc:
+                                last_error = f"parse error: {exc}"
+                                return None, fac_id, "failed"
+                        last_error = error or "response did not include a facility profile"
+                        # Explicit "not found" answers are deletions, not outages.
+                        message = data.get("message") if isinstance(data, dict) else ""
+                        if "not found" in str(message).lower():
+                            return None, fac_id, "missing"
+                    elif resp.status == 429:
+                        last_error = "HTTP 429 (rate limited)"
+                        wait = retry_after_seconds(resp, wait)
+                    else:
+                        last_error = f"HTTP {resp.status}"
+            except Exception as exc:
+                last_error = str(exc) or exc.__class__.__name__
+            if attempt < DETAIL_ATTEMPTS - 1:
                 await asyncio.sleep(wait)
+    print(f"   ❌ profile {fac_id} failed after {DETAIL_ATTEMPTS} attempts ({last_error})")
     return None, fac_id, "failed"
 
 
@@ -311,7 +396,7 @@ async def main():
 
     # Get the sheet up front: it is both the write target and the fallback ID source.
     client = get_gspread_client()
-    sheet = retry_sync(lambda: client.open_by_key(SHEET_ID).worksheet("MFR"))
+    sheet = retry_sync(lambda: client.open_by_key(SHEET_ID).worksheet(SHEET_NAME))
     try:
         existing_header = retry_sync(sheet.row_values, 1)
     except Exception:
@@ -350,17 +435,19 @@ async def main():
             rescue = await asyncio.gather(
                 *[fetch_single_facility_async(session, fid, rescue_sem) for fid in failed_ids]
             )
+            still_failed = []
             for profile, fid, err in rescue:
                 if err is None:
                     profiles.append(profile)
                 elif err == "missing":
                     print(f"   skipping deleted facility {fid} (404)")
                 else:
+                    still_failed.append(fid)
                     print(f"   ❌ still failing: {fid}")
 
-            if any(err == "failed" for _, _, err in rescue):
+            if still_failed:
                 raise SystemExit(
-                    "❌ FATAL: some profiles could not be fetched. "
+                    f"❌ FATAL: {len(still_failed)} profiles could not be fetched. "
                     "Leaving the existing sheet untouched rather than writing partial data."
                 )
 
