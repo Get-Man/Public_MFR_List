@@ -1,9 +1,9 @@
-name: 12-Hour MFR to Google Sheets Sync
+name: Daily MFR to Google Sheets Sync
 
 on:
   schedule:
-    # Runs at minute 0 past hour 0 and 12 (UTC time)
-    - cron: '0 0,12 * * *'
+    # Once daily at 02:00 UTC = 5:00 AM EAT (11:00 ሌሊት Ethiopian time)
+    - cron: '0 2 * * *'
   workflow_dispatch:
 
 env:
